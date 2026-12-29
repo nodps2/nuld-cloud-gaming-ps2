@@ -1,0 +1,10 @@
+link: sequence 640x224, 33 ms per picture, profile 4 level 8
+link: end of video (eof 0)
+link: 5.0 s: 29.1 decoded/s, 29.1 shown/s, skipped 0, decode 5 ms avg 76 max, net 333 KB/s, ring 1024 KB, pad 0/s, audio 8 ms free in audsrv, 11 cuts
+link: 5.0 s: 30.0 decoded/s, 30.0 shown/s, skipped 0, decode 5 ms avg 6 max, net 251 KB/s, ring 799 KB, pad 0/s, audio 0 ms free in audsrv, 11 cuts
+link: stopped: 388 decoded, 388 shown, 0 skipped, demux skipped 0 bytes
+link: start, servidor 192.168.0.101, aspecto 16:9, atraso 48 KB
+link: mtu 1400
+link: catalog, 0 games
+link: connected to 192.168.0.101:8099
+link: sequence 512x224, 33 ms per picture, profile 4 level 8

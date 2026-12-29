@@ -1,0 +1,241 @@
+diff --git a/Makefile b/Makefile
+index f26b1cd..c6ffde9 100644
+--- a/Makefile
++++ b/Makefile
+@@ -4,7 +4,7 @@ EE_BIN = link.elf
+ IRX_FILES = iomanX fileXio sio2man mcman mcserv freepad libsd audsrv bdm bdmfs_fatfs usbd_mini usbmass_bd_mini ps2dev9 netman smap
+ EE_OBJS = link.o splash.o logo_data.o iop.o gfx.o font_data.o ui_data.o ini.o net.o http.o mpegps.o $(IRX_FILES:=_irx.o)
+ EE_LIBS = -L$(PS2SDK)/ports/lib -lwolfssl -lnetman -lps2ip -Xlinker --wrap=open -Xlinker --wrap=read -lmpeg -lmad -laudsrv \
+-	-lcdvd -lmc -lfont -lpacket -ldma -lgraph -ldraw -lpad -lfileXio -lpatches -lc
++	-lcdvd -lmc -lfont -lpacket -ldma -lgraph -ldebug -ldraw -lpad -lfileXio -lpatches -lc
+ EE_INCS += -I$(PS2SDK)/ports/include # wolfssl (net.c), libmad (link.c): ps2sdk ports
+ 
+ all: $(EE_BIN)
+diff --git a/gfx.c b/gfx.c
+index 6477183..c693348 100644
+--- a/gfx.c
++++ b/gfx.c
+@@ -238,21 +238,18 @@ int gfx_init(void)
+ 
+ 	graph_vram_clear();
+ 	for (int i = 0; i < 2; i++) {
+-		fb[i] = (framebuffer_t){ .width = GFX_W, .height = GFX_H, .psm = GS_PSM_16, .mask = 0 };
++		fb[i] = (framebuffer_t){ .width = FB_W, .height = FB_H, .psm = GS_PSM_16, .mask = 0 };
+ 		// height rounded to whole CT16 pages (64 lines): graph_vram_size does not round it (docs/sources.md)
+-		fb[i].address = graph_vram_allocate(GFX_W, (GFX_H + 63) / 64 * 64, GS_PSM_16, GRAPH_ALIGN_PAGE);
++		fb[i].address = graph_vram_allocate(FB_W, (FB_H + 63) / 64 * 64, GS_PSM_16, GRAPH_ALIGN_PAGE);
+ 	}
+-	vram_lo = fb[1].address + GFX_W * 768 / 2; // CT16 = 2 px per word
++	vram_lo = fb[1].address + FB_W * 512 / 2; // CT16 = 2 px per word
+ 	vram_hi = 1048576;                          // GS VRAM in words (ps2tek:110)
+ 	z = (zbuffer_t){ 0 };
+ 
+-	graph_set_mode(GRAPH_MODE_NONINTERLACED, GRAPH_MODE_HDTV_720P, GRAPH_MODE_FRAME, GRAPH_DISABLE);
+-	graph_set_screen(0, 0, GFX_W, GFX_H);
+-	u64 d = GS_SET_DISPLAY(DISPLAY_DX, DISPLAY_DY, 0, 0, GFX_W - 1, GFX_H - 1); // native 1280x720: MAGH = MAGV = x1
+-	*GS_REG_DISPLAY1 = d;
+-	*GS_REG_DISPLAY2 = d;
++	graph_set_mode(GRAPH_MODE_INTERLACED, GRAPH_MODE_AUTO, GRAPH_MODE_FIELD, GRAPH_ENABLE); // NTSC o PAL segun la consola
++	graph_set_screen(0, 0, FB_W, FB_H);
+ 	graph_set_bgcolor(0, 0, 0);
+-	graph_set_framebuffer_filtered(fb[0].address, GFX_W, GS_PSM_16, 0, 0);
++	graph_set_framebuffer_filtered(fb[0].address, FB_W, GS_PSM_16, 0, 0);
+ 
+ 	// alpha test NOTEQUAL 0 and ALPHA = (Cs - Cd) * As + Cd come from draw_setup_environment (ps2sdk draw.c)
+ 	qword_t *e = draw_setup_environment(pk->data, 0, &fb[back], &z);
+@@ -325,8 +322,10 @@ static unsigned half(unsigned rgb) // textured draws: MODULATE by 0x80 = x1, so
+ {
+ 	return ((rgb >> 16 & 255) + 1) >> 1 << 16 | ((rgb >> 8 & 255) + 1) >> 1 << 8 | ((rgb & 255) + 1) >> 1;
+ }
++static int raw_xy; // 1: destino fuera de pantalla, sin escalar
+ static void xyz16(int x16, int y16) // coordinates in 1/16 pixel
+ {
++	if (!raw_xy) x16 = x16 * FB_W / GFX_W, y16 = y16 * FB_H / GFX_H;
+ 	PACK_GIFTAG(q, GIF_SET_XYZ(x16 + (2048 << 4), y16 + (2048 << 4), 0), GIF_REG_XYZ2); q++;
+ }
+ static void uv16(int u16, int v16) { PACK_GIFTAG(q, GIF_SET_UV(u16, v16), GIF_REG_UV); q++; }
+@@ -435,7 +434,7 @@ void gfx_vmesh(const short *v, int nv, const unsigned short *tri, int ntri, cons
+ void gfx_scissor(int x0, int y0, int x1, int y1)
+ {
+ 	if (!room(1)) return;
+-	PACK_GIFTAG(q, GS_SET_SCISSOR(x0, x1, y0, y1), GS_REG_SCISSOR); q++;
++	PACK_GIFTAG(q, GS_SET_SCISSOR(x0 * FB_W / GFX_W, (x1 + 1) * FB_W / GFX_W - 1, y0 * FB_H / GFX_H, (y1 + 1) * FB_H / GFX_H - 1), GS_REG_SCISSOR); q++;
+ }
+ 
+ // textured quad, screen rect in 1/16 px, texels (u, v)-(u2, v2) in 1/16, colour top -> bottom (true RGB), blended
+@@ -630,7 +629,9 @@ int gfx_mesh(const unsigned short *tex, const gfx_vtx *v, int n, int x, int y)
+ 	prim(GS_PRIM_SPRITE, 0, 0, 0, 0); // clear: colour 0, alpha 0 (A bit 0), Z 0
+ 	rgba_a(0, 0);
+ 	xyz16(0, 0);
++	raw_xy = 1;
+ 	xyz16(64 << 4, 64 << 4);
++	raw_xy = 0;
+ 	ad(GS_SET_TEST(0, 0, 0, 0, 0, 0, 1, ZTEST_METHOD_GREATER_EQUAL), GS_REG_TEST);
+ 	if (tex) {
+ 		filter(1); // 128x128 texture on a ~56 px mesh: bilinear
+@@ -647,9 +648,9 @@ int gfx_mesh(const unsigned short *tex, const gfx_vtx *v, int n, int x, int y)
+ 		q++;
+ 	}
+ 	// back to the screen, as draw_setup_environment left it (z = {0}: ZBUF masked, Z test always)
+-	ad(GS_SET_FRAME(fb[back].address >> 11, GFX_W >> 6, GS_PSM_16, 0), GS_REG_FRAME);
++	ad(GS_SET_FRAME(fb[back].address >> 11, FB_W >> 6, GS_PSM_16, 0), GS_REG_FRAME);
+ 	ad(GS_SET_ZBUF(0, 0, 1), GS_REG_ZBUF);
+-	ad(GS_SET_SCISSOR(0, GFX_W - 1, 0, GFX_H - 1), GS_REG_SCISSOR);
++	ad(GS_SET_SCISSOR(0, FB_W - 1, 0, FB_H - 1), GS_REG_SCISSOR);
+ 	ad(GS_SET_FBA(1), GS_REG_FBA);
+ 	ad(GS_SET_TEST(1, ATEST_METHOD_NOTEQUAL, 0, ATEST_KEEP_FRAMEBUFFER, 0, 0, 1, ZTEST_METHOD_ALLPASS), GS_REG_TEST);
+ 	ad(GS_SET_TEXFLUSH(1), GS_REG_TEXFLUSH); // the target was just written: drop cached texels
+@@ -724,7 +725,7 @@ void gfx_flip(void)
+ {
+ 	while (PollSema(vsync_sema) >= 0) {} // drop a vblank that already passed: wait for the next one
+ 	WaitSema(vsync_sema);
+-	graph_set_framebuffer_filtered(fb[back].address, GFX_W, GS_PSM_16, 0, 0);
++	graph_set_framebuffer_filtered(fb[back].address, FB_W, GS_PSM_16, 0, 0);
+ 	back ^= 1;
+ }
+ #endif
+diff --git a/gfx.h b/gfx.h
+index a7bbf7e..2112eb0 100644
+--- a/gfx.h
++++ b/gfx.h
+@@ -3,6 +3,8 @@
+ // (textured draws modulate a white texel by that colour). Alpha: 0..0x80, set by gfx_alpha (0x80 = opaque).
+ #define GFX_W 1280
+ #define GFX_H 720
++#define FB_W 640 // salida 480i/576i por AV: se dibuja en 1280x720 logico y se reduce al dibujar
++#define FB_H 448
+ #define GFX_GLYPHS 167 // ASCII 32-126, then GFX_EXTRAS Latin-1 letters (font_extras, tools/font.py)
+ #define GFX_EXTRAS 72
+ 
+diff --git a/link.c b/link.c
+index cde4689..45998ad 100644
+--- a/link.c
++++ b/link.c
+@@ -19,6 +19,13 @@
+ //   L1+L2+R1+R2 + START leaves (Exit: the OSD, and FMCB's autoboot brings ORBIT back)
+ // - every 5 s a line goes to mass0:/link.txt (and the EE serial port): pictures decoded / shown / skipped, decode ms,
+ //   network KB/s, ring KB, pad packets/s
++#include <debug.h>
++#include <graph.h>
++#include <draw.h>
++#include <gs_gp.h>
++#include <gs_psm.h>
++#include <gif_tags.h>
++#include <dma.h>
+ #include <stdio.h>
+ #include <stdarg.h>
+ #include <stdlib.h>
+@@ -310,29 +317,57 @@ static void *video_init(void *u, MPEGSequenceInfo *si)
+ 
+ // ---- screen ----
+ static int asp_w = 16, asp_h = 9; // [link] aspecto: the PC screen's shape; the stream is anamorphic (512x448)
+-static void draw_picture(int w, int h, const char *osd)
++// salida AV directa: cada macrobloque del IPU se copia tal cual a un framebuffer 512x448 (sin texturas ni primitivas)
++static framebuffer_t dfb[2];
++static int dback, dready;
++static void video_mode(void)
+ {
+-	gfx_begin();
+-	gfx_alpha(0x80);
+-	gfx_rect(0, 0, GFX_W, GFX_H, 0);
+-	int dh = GFX_H, dw = GFX_H * asp_w / asp_h;
+-	if (dw > GFX_W) dw = GFX_W, dh = GFX_W * asp_h / asp_w;
+-	gfx_mb32(pic, w, h, (GFX_W - dw) / 2, (GFX_H - dh) / 2, dw, dh); // straight from the IPU's output by DMA
+-	if (osd) { // the gate numbers, at the top
+-		gfx_alpha(0x50);
+-		gfx_rect(40, 96, 1200, 40, 0);
+-		gfx_alpha(0x80);
+-		gfx_text(&gfx_font_mono, 56, 104, osd, TEXT);
++	graph_wait_vsync();
++	graph_vram_clear();
++	for (int i = 0; i < 2; i++) {
++		dfb[i].width = 512, dfb[i].height = 448, dfb[i].psm = GS_PSM_32, dfb[i].mask = 0;
++		dfb[i].address = graph_vram_allocate(512, 448, GS_PSM_32, GRAPH_ALIGN_PAGE);
+ 	}
+-	gfx_end();
+-	gfx_flip();
++	graph_set_mode(GRAPH_MODE_INTERLACED, GRAPH_MODE_AUTO, GRAPH_MODE_FIELD, GRAPH_ENABLE);
++	graph_set_screen(0, 0, 512, 448);
++	graph_set_bgcolor(0, 0, 0);
++	graph_set_framebuffer_filtered(dfb[0].address, 512, GS_PSM_32, 0, 0);
++	graph_enable_output();
++	dma_channel_initialize(DMA_CHANNEL_GIF, NULL, 0);
++	dback = 1, dready = 1;
++}
++static void draw_picture(int w, int h, const char *osd)
++{
++	static qword_t hd[8] __attribute__((aligned(64)));
++	(void)osd;
++	if (!dready) video_mode();
++	int mbw = (w + 15) >> 4;
++	FlushCache(0);
++	for (int my = 0; my + 16 <= 448 && my < h; my += 16)
++		for (int mx = 0; mx + 16 <= 512 && mx < w; mx += 16) {
++			qword_t *q = hd;
++			PACK_GIFTAG(q, GIF_SET_TAG(4, 0, 0, 0, 0, 1), GIF_REG_AD); q++;
++			PACK_GIFTAG(q, GS_SET_BITBLTBUF(0, 0, 0, dfb[dback].address >> 6, 512 >> 6, GS_PSM_32), GS_REG_BITBLTBUF); q++;
++			PACK_GIFTAG(q, GS_SET_TRXPOS(0, 0, mx, my, 0), GS_REG_TRXPOS); q++;
++			PACK_GIFTAG(q, GS_SET_TRXREG(16, 16), GS_REG_TRXREG); q++;
++			PACK_GIFTAG(q, GS_SET_TRXDIR(0), GS_REG_TRXDIR); q++;
++			PACK_GIFTAG(q, GIF_SET_TAG(64, 1, 0, 0, 2, 0), 0); q++;
++			dma_channel_send_normal(DMA_CHANNEL_GIF, hd, q - hd, 0, 0);
++			dma_channel_wait(DMA_CHANNEL_GIF, 0);
++			dma_channel_send_normal(DMA_CHANNEL_GIF, pic + ((my >> 4) * mbw + (mx >> 4)) * 1024, 64, 0, 0);
++			dma_channel_wait(DMA_CHANNEL_GIF, 0);
++		}
++	graph_wait_vsync();
++	graph_set_framebuffer_filtered(dfb[dback].address, 512, GS_PSM_32, 0, 0);
++	dback ^= 1;
+ }
+ 
+-static void screen(const char *title, const char *body) // everything before the menu: the NULD splash (splash.c)
++static void screen(const char *title, const char *body) // texto simple (640x448, sirve por AV)
+ {
+ 	(void)title;
+-	splash_msg(body);
+-	splash_start();
++	init_scr();
++	dready = 0;
++	scr_printf("\n\n  NULD Link AV\n\n  %s\n", body);
+ }
+ 
+ static unsigned edges(unsigned b) // the buttons that went down since the last call
+@@ -600,7 +635,6 @@ int main(void)
+ 	// priorities as orbit-jellyfin: the HTTP reader (0x30) and the pad (0x40) block most of the time; lwIP's tcpip
+ 	// thread (0x58) and netman (0x56-0x59) must preempt the decode + draw, which only this thread does
+ 	ChangeThreadPriority(GetThreadId(), 0x60);
+-	if (!gfx_init()) printf("gfx_init: VRAM pool too small\n");
+ 	screen("ORBIT Link", L("Cargando módulos...", "Loading modules..."));
+ 	if (!iop_init()) { screen("ORBIT Link", L("Sin USB (mass0:)", "No USB (mass0:)")); SleepThread(); }
+ 	audsrv_init();
+@@ -650,21 +684,18 @@ int main(void)
+ 		}
+ 		if (leave) break;
+ 	}
+-	if (!leave) screen("ORBIT Link", L("Cargando portadas...", "Loading covers...")), load_covers();
+-	splash_stop(); // the menu and the stream draw for themselves
+ 	while (!leave) {
+-		int g = menu();
+-		if (g < 0) break;
+-		if (g) {
+-			snprintf(msg, sizeof(msg), "/launch/%d", g - 1);
+-			get_body(msg, msg, 0);
+-			logf_("link: launched %s\n", gname[g - 1]);
++		screen("", "Conectando con la PC...  (L1+L2+R1+R2+START sale)");
++		if (http_open(&hs, host, VIDEO_PORT, "GET", "/", "", NULL) == 200) {
++			logf_("link: connected to %s:%d\n", host, VIDEO_PORT);
++			play();
++		} else http_close(&hs);
++		if (!leave) screen("", "La PC no mando video. Mira la ventana de 2-iniciar.bat");
++		for (int t = 0; t < 30 && !leave; t++) {
++			if (leave_combo(pad_buttons())) leave = 1;
++			usleep(100000);
+ 		}
+-		if (http_open(&hs, host, VIDEO_PORT, "GET", "/", "", NULL) != 200) { http_close(&hs); continue; }
+-		logf_("link: connected to %s:%d%s\n", host, VIDEO_PORT, hs.chunked ? " (chunked)" : "");
+-		play();
+ 	}
+ 	logf_("link: leaving\n");
+-	gfx_shutdown();
+ 	return 0; // Exit: back to the OSD, and FMCB's autoboot to ORBIT
+ }
